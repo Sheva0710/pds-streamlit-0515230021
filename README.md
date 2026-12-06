@@ -3,7 +3,7 @@
 **Course:** Programming for Data Science — Term Project  
 **Student:** Gürkan Yıldırım  
 **Student Number:** `0515230021`  
-**Live Streamlit App:** *Will be added right after Streamlit Community Cloud deployment*  
+**Live Streamlit App:** https://pds-app-0515230021-5oixh3h5ca6dkvy2asjg5h.streamlit.app/  
 **GitHub Repository:** https://github.com/Sheva0710/pds-streamlit-0515230021
 
 ---
