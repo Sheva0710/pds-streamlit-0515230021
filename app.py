@@ -8,6 +8,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
+import seaborn as sns
 import streamlit as st
 
 # -----------------------------------------------------------------------------
@@ -266,6 +267,191 @@ def render_tab1_overview(df: pd.DataFrame) -> None:
 
 
 # -----------------------------------------------------------------------------
+# Tab 2: Data Visualization
+# -----------------------------------------------------------------------------
+def render_tab2_visualization(df: pd.DataFrame) -> None:
+    """Render Tab 2: Box plot, histogram, and scatter plot with interpretations."""
+    st.header("2. Data Visualization")
+    st.caption(
+        "Exploring key numeric variables and how they differ between non-purchasing and purchasing sessions "
+        "using the three chart types covered in class: box plot, histogram, and scatter plot."
+    )
+
+    plot_df = df[["ProductRelated", "ExitRates", "PageValues", TARGET_COL]].copy()
+    plot_df["Outcome"] = plot_df[TARGET_COL].map(
+        {False: "No Purchase (False)", True: "Purchase (True)"}
+    )
+    outcome_palette = {
+        "No Purchase (False)": MUTED_COLOR,
+        "Purchase (True)": ACCENT_COLOR,
+    }
+
+    # --- Chart 1: Box Plot (ProductRelated by Revenue) ---
+    st.subheader("1. Box Plot — Product-Related Pages Visited by Session Outcome")
+    col_chart1, col_text1 = st.columns([1.6, 1.0])
+
+    with col_chart1:
+        with sns.axes_style("whitegrid"):
+            fig1, ax1 = plt.subplots(figsize=(7.5, 4.2))
+            sns.boxplot(
+                x="ProductRelated",
+                y="Outcome",
+                hue="Outcome",
+                data=plot_df,
+                palette=outcome_palette,
+                legend=False,
+                ax=ax1,
+                flierprops=dict(marker="o", markersize=3, alpha=0.35),
+            )
+            ax1.set_title(
+                "Product-Related Pages Visited: No Purchase vs. Purchase",
+                fontsize=12,
+                fontweight="bold",
+                pad=10,
+            )
+            ax1.set_xlabel("Number of Product-Related Pages Visited")
+            ax1.set_ylabel("Session Outcome (Revenue)")
+            fig1.tight_layout()
+            st.pyplot(fig1)
+            plt.close(fig1)
+
+    with col_text1:
+        st.markdown(
+            """
+            <div class="info-card">
+                <strong>Interpretation</strong><br><br>
+                This box plot compares the number of product-related pages visited across non-purchasing and
+                purchasing sessions. Sessions ending in a purchase have nearly double the median page views
+                (<strong>29</strong> vs. <strong>16</strong>) and a noticeably higher upper quartile
+                (<strong>Q3 = 57</strong> vs. <strong>35</strong>), while both groups exhibit right-side
+                outliers reaching up to 705 pages. This upward shift shows that buyers actively browse and
+                compare products across the catalog rather than leaving after a single item, indicating that
+                <code>ProductRelated</code> is a useful supporting signal for our classifier despite partial
+                overlap between the two boxes.
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    st.markdown("---")
+
+    # --- Chart 2: Histogram (ExitRates Distribution) ---
+    st.subheader("2. Histogram — Distribution of Session Exit Rates")
+    col_chart2, col_text2 = st.columns([1.6, 1.0])
+
+    with col_chart2:
+        with sns.axes_style("whitegrid"):
+            fig2, ax2 = plt.subplots(figsize=(7.5, 4.2))
+            sns.histplot(
+                data=plot_df,
+                x="ExitRates",
+                bins=25,
+                kde=True,
+                color=ACCENT_COLOR,
+                edgecolor="white",
+                ax=ax2,
+            )
+            mean_exit = float(plot_df["ExitRates"].mean())
+            median_exit = float(plot_df["ExitRates"].median())
+            ax2.axvline(
+                mean_exit,
+                color="#E76F51",
+                linestyle="--",
+                linewidth=2,
+                label=f"Mean = {mean_exit:.4f}",
+            )
+            ax2.axvline(
+                median_exit,
+                color=PRIMARY_COLOR,
+                linestyle=":",
+                linewidth=2,
+                label=f"Median = {median_exit:.4f}",
+            )
+            ax2.set_title(
+                "Distribution of Average Session Exit Rates",
+                fontsize=12,
+                fontweight="bold",
+                pad=10,
+            )
+            ax2.set_xlabel("Average Exit Rate of Visited Pages")
+            ax2.set_ylabel("Number of Sessions")
+            ax2.legend()
+            fig2.tight_layout()
+            st.pyplot(fig2)
+            plt.close(fig2)
+
+    with col_text2:
+        st.markdown(
+            """
+            <div class="info-card">
+                <strong>Interpretation</strong><br><br>
+                This histogram displays the distribution of average session <code>ExitRates</code> across all
+                12,330 browsing sessions. Because the mean (<strong>0.0431</strong>) is substantially higher
+                than the median (<strong>0.0252</strong>), the distribution is clearly right-skewed, with a
+                distinct secondary spike at <strong>0.20</strong> representing visitors who leave immediately
+                from the landing page without further interaction. This separates users into active browsers
+                and immediate-exit visitors—an important signal for classification, since high exit-rate
+                sessions (<code>ExitRates ≥ 0.10</code>) convert at only <strong>0.55%</strong>, making
+                <code>ExitRates</code> a strong negative indicator of purchase intention.
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    st.markdown("---")
+
+    # --- Chart 3: Scatter Plot (ExitRates vs PageValues colored by Revenue) ---
+    st.subheader("3. Scatter Plot — Exit Rates vs. Page Values by Session Outcome")
+    col_chart3, col_text3 = st.columns([1.6, 1.0])
+
+    with col_chart3:
+        with sns.axes_style("whitegrid"):
+            fig3, ax3 = plt.subplots(figsize=(7.5, 4.4))
+            sns.scatterplot(
+                x="ExitRates",
+                y="PageValues",
+                hue="Outcome",
+                data=plot_df,
+                palette=outcome_palette,
+                alpha=0.55,
+                s=24,
+                edgecolor="none",
+                ax=ax3,
+            )
+            ax3.set_title(
+                "Exit Rates vs. Page Values Colored by Session Outcome",
+                fontsize=12,
+                fontweight="bold",
+                pad=10,
+            )
+            ax3.set_xlabel("Average Exit Rate")
+            ax3.set_ylabel("Average Page Values")
+            ax3.legend(title="Session Outcome")
+            fig3.tight_layout()
+            st.pyplot(fig3)
+            plt.close(fig3)
+
+    with col_text3:
+        st.markdown(
+            """
+            <div class="info-card">
+                <strong>Interpretation</strong><br><br>
+                This scatter plot examines the joint relationship between <code>ExitRates</code> and
+                <code>PageValues</code>, colored by session outcome (<code>Revenue</code>). Purchasing
+                sessions concentrate heavily in the low-exit, positive-value region
+                (<code>ExitRates &lt; 0.05</code> and <code>PageValues &gt; 0</code>, covering
+                <strong>80.6%</strong> of purchases), whereas non-purchasing sessions cluster overwhelmingly
+                along the <code>PageValues = 0</code> axis (<strong>88.6%</strong> of non-purchases).
+                Practically, shoppers who reach high-value pages such as cart or checkout views while staying
+                engaged on the site are far more likely to buy, and this sharp visual separation shows that
+                combining these two features gives our classification model strong discriminatory power.
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+
+# -----------------------------------------------------------------------------
 # Main Application Entry Point
 # -----------------------------------------------------------------------------
 def main() -> None:
@@ -292,8 +478,7 @@ def main() -> None:
         render_tab1_overview(df_raw)
 
     with tab2:
-        st.header("2. Data Visualization")
-        st.info("Coming in Step 2: Box plots, histograms, scatter plots, and written interpretations.")
+        render_tab2_visualization(df_raw)
 
     with tab3:
         st.header("3. Data Pre-processing")
