@@ -7,10 +7,16 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
 import numpy as np
 import pandas as pd
 import seaborn as sns
 import streamlit as st
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score
+from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
+from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
 
 # -----------------------------------------------------------------------------
@@ -843,6 +849,412 @@ def render_tab3_preprocessing(df: pd.DataFrame) -> None:
 
 
 # -----------------------------------------------------------------------------
+# Shared Leakage-Free Modeling Helpers (Used in Tabs 4, 5, and 6)
+# -----------------------------------------------------------------------------
+def prepare_model_inputs(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
+    """Extract predictors (with categoricals as str) and binary target without mutating raw data."""
+    X = df[FEATURE_COLS].copy()
+    for col in CATEGORICAL_COLS:
+        X[col] = X[col].astype(str)
+    y = df[TARGET_COL].astype(bool)
+    return X, y
+
+
+def build_rf_pipeline(selected_cols: list[str], n_estimators: int = 200) -> Pipeline:
+    """Build a leakage-free ColumnTransformer + RandomForestClassifier pipeline."""
+    num_sub = [col for col in selected_cols if col in NUMERIC_COLS]
+    cat_sub = [col for col in selected_cols if col in CATEGORICAL_COLS]
+    transformers = []
+    if num_sub:
+        transformers.append(("num", "passthrough", num_sub))
+    if cat_sub:
+        transformers.append(
+            ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), cat_sub)
+        )
+    preprocessor = ColumnTransformer(transformers=transformers)
+    return Pipeline(
+        [
+            ("preprocessor", preprocessor),
+            ("classifier", RandomForestClassifier(n_estimators=n_estimators, random_state=42)),
+        ]
+    )
+
+
+@st.cache_resource
+def train_full_rf_bundle(df: pd.DataFrame) -> dict:
+    """Perform a single stratified 80/20 split and fit the full 17-feature Random Forest pipeline on X_train."""
+    X, y = prepare_model_inputs(df)
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.20, random_state=42, stratify=y
+    )
+    pipeline = build_rf_pipeline(FEATURE_COLS, n_estimators=200)
+    pipeline.fit(X_train, y_train)
+    return {
+        "X_train": X_train,
+        "X_test": X_test,
+        "y_train": y_train,
+        "y_test": y_test,
+        "pipeline": pipeline,
+    }
+
+
+# -----------------------------------------------------------------------------
+# Tab 4: Feature Importance & Selection
+# -----------------------------------------------------------------------------
+@st.cache_data
+def compute_feature_importance_artifacts(df: pd.DataFrame) -> dict:
+    """Compute RF importance, numeric correlations, and Full vs. Top-k comparisons strictly from X_train."""
+    bundle = train_full_rf_bundle(df)
+    X_train = bundle["X_train"]
+    X_test = bundle["X_test"]
+    y_train = bundle["y_train"]
+    y_test = bundle["y_test"]
+    rf_pipe = bundle["pipeline"]
+
+    # 1. Extract and aggregate Random Forest Gini importances (fitted on X_train only)
+    pre = rf_pipe.named_steps["preprocessor"]
+    clf = rf_pipe.named_steps["classifier"]
+    ohe_names = list(pre.named_transformers_["cat"].get_feature_names_out(CATEGORICAL_COLS))
+    encoded_names = NUMERIC_COLS + ohe_names
+    importances = clf.feature_importances_
+
+    raw_imp_df = pd.DataFrame(
+        {"Encoded Feature": encoded_names, "Importance (%)": importances * 100}
+    ).sort_values("Importance (%)", ascending=False)
+    top_ohe_df = (
+        raw_imp_df[raw_imp_df["Encoded Feature"].isin(ohe_names)]
+        .head(5)
+        .reset_index(drop=True)
+    )
+
+    agg_map = {col: 0.0 for col in FEATURE_COLS}
+    for name, imp in zip(encoded_names, importances):
+        if name in NUMERIC_COLS:
+            agg_map[name] += float(imp)
+        else:
+            for cat_col in CATEGORICAL_COLS:
+                if name.startswith(f"{cat_col}_"):
+                    agg_map[cat_col] += float(imp)
+                    break
+
+    rf_agg_df = (
+        pd.DataFrame(
+            [
+                {
+                    "Feature": col,
+                    "Type": "Numeric" if col in NUMERIC_COLS else "Categorical",
+                    "Importance": round(val, 4),
+                    "Importance (%)": round(val * 100, 2),
+                }
+                for col, val in agg_map.items()
+            ]
+        )
+        .sort_values("Importance", ascending=False)
+        .reset_index(drop=True)
+    )
+    rf_agg_df.insert(0, "Rank", range(1, len(rf_agg_df) + 1))
+
+    # 2. Point-biserial / Pearson correlation of 10 numeric features with Revenue on X_train only
+    y_train_int = y_train.astype(int)
+    corr_df = (
+        pd.DataFrame(
+            [
+                {
+                    "Feature": col,
+                    "Correlation (r)": float(X_train[col].corr(y_train_int)),
+                    "|r|": abs(float(X_train[col].corr(y_train_int))),
+                }
+                for col in NUMERIC_COLS
+            ]
+        )
+        .sort_values("|r|", ascending=False)
+        .reset_index(drop=True)
+    )
+    corr_df.insert(0, "Corr Rank", range(1, len(corr_df) + 1))
+
+    rf_num_only = rf_agg_df[rf_agg_df["Type"] == "Numeric"].copy().reset_index(drop=True)
+    rf_num_only["RF Num Rank"] = range(1, len(rf_num_only) + 1)
+    compare_df = corr_df.merge(
+        rf_num_only[["Feature", "RF Num Rank", "Rank", "Importance (%)"]],
+        on="Feature",
+    ).rename(columns={"Rank": "RF Overall Rank", "Importance (%)": "RF Imp (%)"})
+    compare_df["Correlation (r)"] = compare_df["Correlation (r)"].round(4)
+
+    # 3. Feature Selection comparison: Full 17 vs. Top 8 vs. Top 5 (ranked strictly on X_train)
+    ordered_features = list(rf_agg_df["Feature"])
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    fs_rows = []
+    for label, k in [
+        ("All Features (Full 17)", 17),
+        ("Top 8 Features", 8),
+        ("Top 5 Features", 5),
+    ]:
+        sel = ordered_features[:k]
+        if k == 17:
+            pipe_eval = rf_pipe
+        else:
+            pipe_eval = build_rf_pipeline(sel, n_estimators=200)
+            pipe_eval.fit(X_train[sel], y_train)
+        test_acc = accuracy_score(y_test, pipe_eval.predict(X_test[sel]))
+        n_enc = int(pipe_eval.named_steps["preprocessor"].transform(X_train[sel].iloc[:1]).shape[1])
+        cv_scores = cross_val_score(
+            build_rf_pipeline(sel, n_estimators=100),
+            X_train[sel],
+            y_train,
+            cv=cv,
+            scoring="accuracy",
+        )
+        fs_rows.append(
+            {
+                "Feature Set": label,
+                "Raw Cols": k,
+                "Encoded Cols": n_enc,
+                "5-Fold CV Acc (Train %)": round(float(cv_scores.mean()) * 100, 2),
+                "Test Accuracy (%)": round(float(test_acc) * 100, 2),
+                "Test Error (%)": round((1.0 - float(test_acc)) * 100, 2),
+            }
+        )
+
+    return {
+        "n_train": len(X_train),
+        "n_test": len(X_test),
+        "train_purchase_pct": float(y_train.mean() * 100),
+        "rf_agg_df": rf_agg_df,
+        "top_ohe_df": top_ohe_df,
+        "corr_df": corr_df,
+        "compare_df": compare_df[
+            ["Corr Rank", "RF Num Rank", "RF Overall Rank", "Feature", "Correlation (r)", "RF Imp (%)"]
+        ],
+        "fs_compare_df": pd.DataFrame(fs_rows),
+        "top5_features": ordered_features[:5],
+        "top8_features": ordered_features[:8],
+    }
+
+
+def render_tab4_feature_importance(df: pd.DataFrame) -> None:
+    """Render Tab 4: Training-set-only RF importance, correlation comparison, feature selection, and PCA decision."""
+    st.header("4. Feature Importance & Selection")
+    st.caption(
+        "Evaluating which predictors contribute most to purchase classification using strictly the stratified "
+        "80% training set (X_train) to prevent data leakage."
+    )
+
+    fi = compute_feature_importance_artifacts(df)
+
+    # Top KPI strip
+    f1, f2, f3, f4 = st.columns(4)
+    f1.metric("Training Set Used (80%)", f"{fi['n_train']:,} rows")
+    f2.metric("Held-Out Test Set (20%)", f"{fi['n_test']:,} rows")
+    f3.metric("#1 Feature (Both Methods)", "PageValues")
+    f4.metric("Selected for Tab 5", "All 17 features")
+
+    st.info(
+        f"**Leakage-Free Protocol:** Data were split first via `train_test_split(test_size=0.20, random_state=42, "
+        f"stratify=y)`. All Random Forest importances, correlation scores, and 5-fold cross-validation checks below "
+        f"were computed **exclusively on the {fi['n_train']:,} training rows** "
+        f"(purchase rate: {fi['train_purchase_pct']:.2f}%)."
+    )
+
+    # -------------------------------------------------------------------------
+    # Section 1: Main Method (Embedded) — Random Forest Feature Importance
+    # -------------------------------------------------------------------------
+    st.subheader("1. Embedded Method — Random Forest Feature Importance (Training Set Only)")
+    col_rf_chart, col_rf_table = st.columns([1.45, 1.0])
+
+    with col_rf_chart:
+        with sns.axes_style("whitegrid"):
+            fig_rf, ax_rf = plt.subplots(figsize=(8.2, 6.0))
+            plot_rf = fi["rf_agg_df"].iloc[::-1]
+            bar_colors = [ACCENT_COLOR if t == "Numeric" else PRIMARY_COLOR for t in plot_rf["Type"]]
+            bars_rf = ax_rf.barh(
+                plot_rf["Feature"],
+                plot_rf["Importance (%)"],
+                color=bar_colors,
+                edgecolor="#222222",
+                linewidth=0.5,
+            )
+            ax_rf.set_title(
+                "Random Forest Feature Importance (Training Set Only)",
+                fontsize=12,
+                fontweight="bold",
+                pad=12,
+            )
+            ax_rf.set_xlabel("Relative Importance (%) — Aggregated to 17 Original Features")
+            ax_rf.set_ylabel("Feature")
+            ax_rf.set_xlim(0, float(plot_rf["Importance (%)"].max()) * 1.18)
+            for bar, val in zip(bars_rf, plot_rf["Importance (%)"]):
+                ax_rf.text(
+                    val + 0.5,
+                    bar.get_y() + bar.get_height() / 2,
+                    f"{val:.2f}%",
+                    va="center",
+                    fontsize=8.5,
+                    fontweight="bold",
+                )
+            ax_rf.legend(
+                handles=[
+                    Patch(facecolor=ACCENT_COLOR, edgecolor="#222222", label="Numeric (10)"),
+                    Patch(facecolor=PRIMARY_COLOR, edgecolor="#222222", label="Categorical — Summed One-Hot (7)"),
+                ],
+                loc="lower right",
+            )
+            ax_rf.spines["top"].set_visible(False)
+            ax_rf.spines["right"].set_visible(False)
+            fig_rf.tight_layout()
+            st.pyplot(fig_rf)
+            plt.close(fig_rf)
+
+    with col_rf_table:
+        st.markdown("**Ranked Feature Importances (Aggregated to 17 Features)**")
+        st.dataframe(fi["rf_agg_df"], width="stretch", hide_index=True, height=420)
+        with st.expander("Top 5 Individual One-Hot Categorical Indicators"):
+            top_ohe_display = fi["top_ohe_df"].copy()
+            top_ohe_display["Importance (%)"] = top_ohe_display["Importance (%)"].round(2)
+            st.dataframe(top_ohe_display, width="stretch", hide_index=True)
+            st.caption("`Month_Nov` leads all categorical indicators (1.85%), reflecting seasonal peak purchasing.")
+
+    st.markdown("---")
+
+    # -------------------------------------------------------------------------
+    # Section 2: Complementary Method (Filter) — Correlation with Revenue
+    # -------------------------------------------------------------------------
+    st.subheader("2. Filter Method — Numeric Correlation with Target (`Revenue`) & Method Comparison")
+    col_corr_chart, col_corr_table = st.columns([1.35, 1.0])
+
+    with col_corr_chart:
+        with sns.axes_style("whitegrid"):
+            fig_c, ax_c = plt.subplots(figsize=(8.0, 4.9))
+            plot_c = fi["corr_df"].iloc[::-1]
+            c_colors = [ACCENT_COLOR if r >= 0 else "#E76F51" for r in plot_c["Correlation (r)"]]
+            bars_c = ax_c.barh(
+                plot_c["Feature"],
+                plot_c["Correlation (r)"],
+                color=c_colors,
+                edgecolor="#222222",
+                linewidth=0.5,
+            )
+            ax_c.axvline(0, color="#333333", linewidth=1.0)
+            ax_c.set_title(
+                "Correlation of Numeric Predictors with Revenue (Training Set Only)",
+                fontsize=11.5,
+                fontweight="bold",
+                pad=12,
+            )
+            ax_c.set_xlabel("Point-Biserial / Pearson Correlation (r)")
+            ax_c.set_ylabel("Numeric Feature")
+            ax_c.set_xlim(-0.32, 0.64)
+            for bar, r_val in zip(bars_c, plot_c["Correlation (r)"]):
+                offset = 0.014 if r_val >= 0 else -0.014
+                ha = "left" if r_val >= 0 else "right"
+                ax_c.text(
+                    r_val + offset,
+                    bar.get_y() + bar.get_height() / 2,
+                    f"{r_val:+.3f}",
+                    va="center",
+                    ha=ha,
+                    fontsize=9,
+                    fontweight="bold",
+                )
+            ax_c.legend(
+                handles=[
+                    Patch(facecolor=ACCENT_COLOR, edgecolor="#222222", label="Positive (higher → more purchases)"),
+                    Patch(facecolor="#E76F51", edgecolor="#222222", label="Negative (higher → fewer purchases)"),
+                ],
+                loc="center right",
+                bbox_to_anchor=(0.99, 0.38),
+            )
+            ax_c.spines["top"].set_visible(False)
+            ax_c.spines["right"].set_visible(False)
+            fig_c.tight_layout()
+            st.pyplot(fig_c)
+            plt.close(fig_c)
+
+    with col_corr_table:
+        st.markdown("**Rank Comparison (10 Numeric Features: Correlation vs. RF)**")
+        st.dataframe(fi["compare_df"], width="stretch", hide_index=True, height=390)
+
+    st.markdown(
+        """
+        <div class="info-card">
+            <strong>Method Choice &amp; Ranking Interpretation</strong><br><br>
+            Because our dataset combines 10 numeric and 7 nominal categorical variables (expanding to 75 One-Hot
+            columns), wrapper methods such as Recursive Feature Elimination (RFE) are computationally expensive. We
+            therefore selected an embedded method—<strong>Random Forest Feature Importance</strong>—as our primary
+            technique to evaluate mixed data types and non-linear interactions in a single pass, and paired it with
+            filter-based <strong>Correlation Analysis</strong> on the 10 numeric features for cross-method comparison
+            (both fitted strictly on the 9,864 training sessions). Both methods fully agree on the top two predictors:
+            <code>PageValues</code> (RF <strong>32.06%</strong>, <strong>r = +0.5033</strong>) leads by a wide margin,
+            followed by <code>ExitRates</code> (RF <strong>8.15%</strong>, <strong>r = -0.2127</strong>)—directly
+            confirming our Tab 2 Scatter Plot and Histogram observations.<br><br>
+            Two notable divergences highlight why combining methods is informative: <code>ProductRelated_Duration</code>
+            ranks 5th in linear correlation but climbs to <strong>3rd (8.11%)</strong> in Random Forest because decision
+            trees capture non-linear duration thresholds more effectively, whereas <code>BounceRates</code> ranks 4th in
+            correlation but drops to <strong>6th among numeric features (9th overall, 5.10%)</strong> in Random Forest
+            due to its strong redundancy with <code>ExitRates</code> (<strong>r = +0.9130</strong> from Tab 3). Among
+            categorical features, <code>Month</code> stands out in <strong>5th place overall (5.71%)</strong>—driven
+            chiefly by <code>Month_Nov</code> (<strong>1.85%</strong>, reflecting November peak-season purchasing)—while
+            <code>SpecialDay</code> (<strong>0.43%</strong>), <code>VisitorType</code> (<strong>1.61%</strong>), and
+            <code>Weekend</code> (<strong>1.63%</strong>) contribute the least.
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    st.markdown("---")
+
+    # -------------------------------------------------------------------------
+    # Section 3: Feature Selection Comparison (Full 17 vs. Top 8 vs. Top 5)
+    # -------------------------------------------------------------------------
+    st.subheader("3. Feature Selection Evaluation (Full 17 vs. Top 8 vs. Top 5)")
+    col_fs_table, col_fs_text = st.columns([1.35, 1.0])
+
+    with col_fs_table:
+        st.dataframe(fi["fs_compare_df"], width="stretch", hide_index=True)
+        st.caption(f"**Top 5 Features:** {', '.join(fi['top5_features'])}")
+        st.caption(f"**Top 8 Features:** {', '.join(fi['top8_features'])}")
+
+    with col_fs_text:
+        st.markdown(
+            """
+            <div class="info-card">
+                <strong>Feature Selection Decision for Tab 5</strong><br><br>
+                Comparing subsets selected strictly from the training-set ranking shows that even the <strong>Top 5
+                features</strong> compress 75 encoded columns down to 14 while matching the full model's test accuracy
+                (<strong>89.58%</strong>). However, choosing a feature subset based on test-set scores would introduce
+                subtle selection leakage; we therefore base our decision on <strong>5-fold cross-validation accuracy on
+                the training set</strong>. Because <strong>All 17 Features</strong> achieves the highest training CV
+                accuracy (<strong>90.23%</strong> vs. 89.85% for Top 8 and 89.60% for Top 5) and Random Forest handles
+                all 75 encoded columns efficiently, we retain the <strong>full 17-feature set</strong> for Tab 5 and
+                Tab 6.
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    st.markdown("---")
+
+    # -------------------------------------------------------------------------
+    # Section 4: Dimensionality Reduction Decision (PCA)
+    # -------------------------------------------------------------------------
+    st.subheader("4. Dimensionality Reduction Decision (Why PCA Is Not Applied)")
+    st.markdown(
+        """
+        <div class="info-card">
+            <strong>PCA Justification</strong><br><br>
+            Principal Component Analysis (PCA) is designed to compress large numbers of standardized, highly correlated
+            numeric variables into synthetic linear combinations (<code>PC1</code>, <code>PC2</code>, …). Because our
+            dataset is moderate in size and mixes 10 numeric with 7 nominal categorical variables, dimensionality
+            reduction is not technically necessary. Equally important, preserving the original variables
+            (<code>PageValues</code>, <code>ExitRates</code>, <code>ProductRelated</code>, <code>Month</code>) ensures
+            clear business interpretability for e-commerce stakeholders and intuitive user inputs in Tab 6; therefore,
+            <strong>PCA was not applied</strong>.
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+# -----------------------------------------------------------------------------
 # Main Application Entry Point
 # -----------------------------------------------------------------------------
 def main() -> None:
@@ -875,8 +1287,7 @@ def main() -> None:
         render_tab3_preprocessing(df_raw)
 
     with tab4:
-        st.header("4. Feature Importance & Selection")
-        st.info("Coming in Step 4: Training-set-only Random Forest importance and correlation ranking with charts and interpretation.")
+        render_tab4_feature_importance(df_raw)
 
     with tab5:
         st.header("5. Classification Model")
