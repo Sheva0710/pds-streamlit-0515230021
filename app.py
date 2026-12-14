@@ -1482,6 +1482,302 @@ def render_tab5_model(model_bundle: dict) -> None:
 
 
 # -----------------------------------------------------------------------------
+# Tab 6: Make a Prediction
+# -----------------------------------------------------------------------------
+MONTH_ORDER = ["Feb", "Mar", "May", "June", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+
+def _sorted_code_options(series: pd.Series) -> list[str]:
+    """Return integer-coded categorical values sorted numerically as strings."""
+    unique_vals = series.astype(str).unique().tolist()
+    return sorted(unique_vals, key=lambda v: int(v) if v.isdigit() else v)
+
+
+def render_tab6_prediction(model_bundle: dict) -> None:
+    """Render Tab 6: Interactive prediction form using the exact trained Pipeline from Tab 5."""
+    st.header("6. Make a Prediction")
+    st.caption(
+        "Enter browsing session attributes below to predict whether the visit will end in a purchase (`Revenue`). "
+        "Your input is processed by the exact leakage-free Random Forest Pipeline fitted on `X_train` in Tab 5."
+    )
+
+    X_train = model_bundle["X_train"]
+    pipeline = model_bundle["pipeline"]
+    acc_pct = model_bundle["test_accuracy"] * 100
+    err_pct = model_bundle["test_error_rate"] * 100
+    base_pct = model_bundle["baseline_accuracy"] * 100
+
+    # Leakage-free default values derived strictly from the training set (X_train)
+    num_medians = {col: float(X_train[col].median()) for col in NUMERIC_COLS}
+    cat_modes = {col: str(X_train[col].mode().iloc[0]) for col in CATEGORICAL_COLS}
+
+    month_options = [m for m in MONTH_ORDER if m in set(X_train["Month"].astype(str).unique())]
+    visitor_options = sorted(X_train["VisitorType"].astype(str).unique().tolist())
+    weekend_options = ["False", "True"]
+    os_options = _sorted_code_options(X_train["OperatingSystems"])
+    browser_options = _sorted_code_options(X_train["Browser"])
+    region_options = _sorted_code_options(X_train["Region"])
+    traffic_options = _sorted_code_options(X_train["TrafficType"])
+
+    # Interactive Form: Top 5 features visible upfront + remaining 12 inside collapsed expander
+    with st.form("prediction_form"):
+        st.subheader("Key Session Indicators (Top 5 Most Influential Features)")
+        st.caption(
+            "Ranked #1–#5 by Random Forest Feature Importance in Tab 4. Adjust these key values or open the "
+            "optional section below to customize all 17 predictors."
+        )
+
+        r1c1, r1c2, r1c3 = st.columns(3)
+        with r1c1:
+            page_values = st.number_input(
+                "PageValues (#1)",
+                min_value=0.0,
+                max_value=400.0,
+                value=round(num_medians["PageValues"], 2),
+                step=1.0,
+                key="pred_page_values",
+                help="Average Google Analytics value of pages visited before conversion (0 = no cart/checkout-value pages visited; > 0 strongly signals purchase intent).",
+            )
+        with r1c2:
+            exit_rates = st.slider(
+                "ExitRates (#2)",
+                min_value=0.0,
+                max_value=0.20,
+                value=round(num_medians["ExitRates"], 4),
+                step=0.001,
+                format="%.3f",
+                key="pred_exit_rates",
+                help="Average exit rate of visited pages (0.000 to 0.200). Lower exit rates indicate deeper engagement; values >= 0.10 rarely convert.",
+            )
+        with r1c3:
+            month = st.selectbox(
+                "Month (#5)",
+                options=month_options,
+                index=month_options.index(cat_modes["Month"]),
+                key="pred_month",
+                help="Month of the browsing session (November has the highest historical purchase rate at 25.35%).",
+            )
+
+        r2c1, r2c2 = st.columns(2)
+        with r2c1:
+            product_related_duration = st.number_input(
+                "ProductRelated_Duration — seconds (#3)",
+                min_value=0.0,
+                max_value=70000.0,
+                value=round(num_medians["ProductRelated_Duration"], 1),
+                step=30.0,
+                key="pred_product_duration",
+                help="Total time spent on product-related pages in seconds (training median ≈ 600s; buyers typically spend ~1,110s).",
+            )
+        with r2c2:
+            product_related = st.number_input(
+                "ProductRelated — page count (#4)",
+                min_value=0,
+                max_value=750,
+                value=int(round(num_medians["ProductRelated"])),
+                step=1,
+                key="pred_product_pages",
+                help="Number of product-related pages visited during the session (training median = 18; buyers median = 29).",
+            )
+
+        with st.expander("Other Session Details (12 features — optional to adjust)", expanded=False):
+            st.caption(
+                "Pre-filled with training-set (`X_train`) medians for numeric features and modes for categorical features."
+            )
+            e1, e2, e3 = st.columns(3)
+            with e1:
+                administrative = st.number_input(
+                    "Administrative (pages)",
+                    min_value=0,
+                    max_value=50,
+                    value=int(round(num_medians["Administrative"])),
+                    step=1,
+                    key="pred_administrative",
+                    help="Number of account/administrative pages visited.",
+                )
+                administrative_duration = st.number_input(
+                    "Administrative_Duration (sec)",
+                    min_value=0.0,
+                    max_value=5000.0,
+                    value=round(num_medians["Administrative_Duration"], 1),
+                    step=10.0,
+                    key="pred_administrative_duration",
+                    help="Total time spent on administrative pages (seconds).",
+                )
+                informational = st.number_input(
+                    "Informational (pages)",
+                    min_value=0,
+                    max_value=50,
+                    value=int(round(num_medians["Informational"])),
+                    step=1,
+                    key="pred_informational",
+                    help="Number of informational/FAQ pages visited.",
+                )
+                informational_duration = st.number_input(
+                    "Informational_Duration (sec)",
+                    min_value=0.0,
+                    max_value=5000.0,
+                    value=round(num_medians["Informational_Duration"], 1),
+                    step=10.0,
+                    key="pred_informational_duration",
+                    help="Total time spent on informational pages (seconds).",
+                )
+
+            with e2:
+                bounce_rates = st.slider(
+                    "BounceRates",
+                    min_value=0.0,
+                    max_value=0.20,
+                    value=round(num_medians["BounceRates"], 4),
+                    step=0.001,
+                    format="%.3f",
+                    key="pred_bounce_rates",
+                    help="Average Google Analytics bounce rate of visited pages (0.000 to 0.200).",
+                )
+                special_day = st.slider(
+                    "SpecialDay (closeness)",
+                    min_value=0.0,
+                    max_value=1.0,
+                    value=round(num_medians["SpecialDay"], 1),
+                    step=0.2,
+                    format="%.1f",
+                    key="pred_special_day",
+                    help="Closeness of the visit date to a special shopping day (0.0 = regular day, 1.0 = on the special day).",
+                )
+                visitor_type = st.selectbox(
+                    "VisitorType",
+                    options=visitor_options,
+                    index=visitor_options.index(cat_modes["VisitorType"]),
+                    key="pred_visitor_type",
+                    help="Returning visitor, new visitor, or other.",
+                )
+                weekend = st.selectbox(
+                    "Weekend",
+                    options=weekend_options,
+                    index=weekend_options.index(cat_modes["Weekend"]),
+                    key="pred_weekend",
+                    help="Whether the session occurred on a weekend.",
+                )
+
+            with e3:
+                operating_systems = st.selectbox(
+                    "OperatingSystems (ID)",
+                    options=os_options,
+                    index=os_options.index(cat_modes["OperatingSystems"]),
+                    key="pred_os",
+                    help="Anonymised visitor operating system category ID.",
+                )
+                browser = st.selectbox(
+                    "Browser (ID)",
+                    options=browser_options,
+                    index=browser_options.index(cat_modes["Browser"]),
+                    key="pred_browser",
+                    help="Anonymised visitor web browser category ID.",
+                )
+                region = st.selectbox(
+                    "Region (ID)",
+                    options=region_options,
+                    index=region_options.index(cat_modes["Region"]),
+                    key="pred_region",
+                    help="Anonymised geographic region ID.",
+                )
+                traffic_type = st.selectbox(
+                    "TrafficType (ID)",
+                    options=traffic_options,
+                    index=traffic_options.index(cat_modes["TrafficType"]),
+                    key="pred_traffic_type",
+                    help="Anonymised traffic source category ID (e.g., direct, banner, campaign).",
+                )
+
+        submitted = st.form_submit_button(
+            "Predict Purchase Intention",
+            type="primary",
+            width="stretch",
+        )
+
+    st.markdown("---")
+
+    # Prediction Output (Left) & Model Reliability Right Beside It (Right)
+    col_result, col_reliability = st.columns([1.45, 1.0])
+
+    with col_result:
+        st.subheader("Prediction Result")
+        if submitted:
+            # Build single-row DataFrame in exact FEATURE_COLS order and dtypes (categoricals as str)
+            input_record = {
+                "Administrative": int(administrative),
+                "Administrative_Duration": float(administrative_duration),
+                "Informational": int(informational),
+                "Informational_Duration": float(informational_duration),
+                "ProductRelated": int(product_related),
+                "ProductRelated_Duration": float(product_related_duration),
+                "BounceRates": float(bounce_rates),
+                "ExitRates": float(exit_rates),
+                "PageValues": float(page_values),
+                "SpecialDay": float(special_day),
+                "Month": str(month),
+                "VisitorType": str(visitor_type),
+                "Weekend": str(weekend),
+                "OperatingSystems": str(operating_systems),
+                "Browser": str(browser),
+                "Region": str(region),
+                "TrafficType": str(traffic_type),
+            }
+            input_df = pd.DataFrame([input_record], columns=FEATURE_COLS)
+
+            # Predict using the exact trained leakage-free Pipeline (no refitting)
+            pred_class = bool(pipeline.predict(input_df)[0])
+            probas = pipeline.predict_proba(input_df)[0]
+            classes = list(pipeline.classes_)
+            prob_false = float(probas[classes.index(False)])
+            prob_true = float(probas[classes.index(True)])
+
+            if pred_class:
+                st.success(
+                    f"**Predicted Outcome: Purchase Expected (`Revenue = True`)** — "
+                    f"Estimated purchase probability: **{prob_true * 100:.1f}%**"
+                )
+            else:
+                st.info(
+                    f"**Predicted Outcome: No Purchase Expected (`Revenue = False`)** — "
+                    f"Estimated non-purchase probability: **{prob_false * 100:.1f}%**"
+                )
+
+            st.markdown("**Class Probability Breakdown (`predict_proba`)**")
+            st.write(f"Purchase (`Revenue = True`): **{prob_true * 100:.2f}%**")
+            st.progress(prob_true)
+            st.write(f"No Purchase (`Revenue = False`): **{prob_false * 100:.2f}%**")
+            st.progress(prob_false)
+
+            with st.expander("View Submitted Input Sent to the Pipeline (All 17 Features)"):
+                st.dataframe(input_df, width="stretch", hide_index=True)
+        else:
+            st.info(
+                "Set the session values above (try increasing **PageValues** above `20` and lowering **ExitRates** "
+                "below `0.02` in **Nov** to see a purchase prediction) and click **Predict Purchase Intention**."
+            )
+
+    with col_reliability:
+        st.subheader("Model Reliability")
+        r1, r2 = st.columns(2)
+        r1.metric("Test Accuracy", f"{acc_pct:.2f}%")
+        r2.metric("Test Error Rate", f"{err_pct:.2f}%")
+        st.markdown(
+            f"""
+            <div class="info-card">
+                <strong>How Reliable Is This Prediction?</strong><br><br>
+                Predictions come from the <strong>Random Forest Pipeline</strong> trained on 9,864 sessions
+                (Full 17 features, leakage-free One-Hot Encoding). On 2,466 unseen test sessions, it achieves
+                <strong>{acc_pct:.2f}% accuracy</strong> (<strong>{err_pct:.2f}% error rate</strong>,
+                +{acc_pct - base_pct:.2f} pp over the {base_pct:.2f}% baseline), with <strong>75.93% precision</strong>
+                and <strong>47.91% recall</strong> on the <code>Purchase (True)</code> class.
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+
+# -----------------------------------------------------------------------------
 # Main Application Entry Point
 # -----------------------------------------------------------------------------
 def main() -> None:
@@ -1521,8 +1817,7 @@ def main() -> None:
         render_tab5_model(model_bundle)
 
     with tab6:
-        st.header("6. Make a Prediction")
-        st.info("Coming in Step 6: Interactive prediction form applying the exact training Pipeline to user inputs.")
+        render_tab6_prediction(model_bundle)
 
 
 if __name__ == "__main__":
