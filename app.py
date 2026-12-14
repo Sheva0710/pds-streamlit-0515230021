@@ -14,7 +14,7 @@ import seaborn as sns
 import streamlit as st
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score
+from sklearn.metrics import accuracy_score, confusion_matrix, precision_recall_fscore_support
 from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
@@ -142,8 +142,8 @@ def build_schema_table(df: pd.DataFrame) -> pd.DataFrame:
 # -----------------------------------------------------------------------------
 # Sidebar
 # -----------------------------------------------------------------------------
-def render_sidebar(df: pd.DataFrame) -> None:
-    """Render sidebar with project summary and dataset quick facts."""
+def render_sidebar(df: pd.DataFrame, model_bundle: dict) -> None:
+    """Render sidebar with project summary, dataset snapshot, and persistent test-set model metrics."""
     with st.sidebar:
         st.title("🛒 Project Navigation")
         st.caption("Programming for Data Science — Term Project")
@@ -159,9 +159,17 @@ def render_sidebar(df: pd.DataFrame) -> None:
 
         st.markdown("---")
         st.subheader("Model Performance")
-        st.info(
-            "The classification model will be added in **Tab 5**. "
-            "Test Accuracy and Error Rate will be displayed here so they remain visible while exploring and predicting."
+        st.caption("Random Forest · Full 17 Features · 200 Trees")
+        acc_pct = model_bundle["test_accuracy"] * 100
+        err_pct = model_bundle["test_error_rate"] * 100
+        base_pct = model_bundle["baseline_accuracy"] * 100
+        gain_pp = acc_pct - base_pct
+
+        st.metric("Test Accuracy", f"{acc_pct:.2f}%")
+        st.metric("Test Error Rate (1 − Acc)", f"{err_pct:.2f}%")
+        st.caption(
+            f"Evaluated on **{len(model_bundle['y_test']):,}** held-out test sessions "
+            f"(+{gain_pp:.2f} pp vs. {base_pct:.2f}% majority-class baseline; leakage-free)."
         )
 
 
@@ -882,19 +890,54 @@ def build_rf_pipeline(selected_cols: list[str], n_estimators: int = 200) -> Pipe
 
 @st.cache_resource
 def train_full_rf_bundle(df: pd.DataFrame) -> dict:
-    """Perform a single stratified 80/20 split and fit the full 17-feature Random Forest pipeline on X_train."""
+    """Perform a single stratified 80/20 split, fit the full 17-feature RF pipeline on X_train, and evaluate on X_test."""
     X, y = prepare_model_inputs(df)
     X_train, X_test, y_train, y_test = train_test_split(
         X, y, test_size=0.20, random_state=42, stratify=y
     )
     pipeline = build_rf_pipeline(FEATURE_COLS, n_estimators=200)
     pipeline.fit(X_train, y_train)
+
+    y_pred = pipeline.predict(X_test)
+    test_accuracy = float(accuracy_score(y_test, y_pred))
+    test_error_rate = 1.0 - test_accuracy
+    baseline_accuracy = float((~y).mean())
+    cm = confusion_matrix(y_test, y_pred, labels=[False, True])
+    tn, fp, fn, tp = (int(v) for v in cm.ravel())
+
+    prec, rec, f1, supp = precision_recall_fscore_support(
+        y_test, y_pred, labels=[False, True], zero_division=0
+    )
+    class_metrics_df = pd.DataFrame(
+        {
+            "Class": ["No Purchase (False)", "Purchase (True)"],
+            "Precision (%)": (prec * 100).round(2),
+            "Recall (%)": (rec * 100).round(2),
+            "F1-Score (%)": (f1 * 100).round(2),
+            "Support": supp.astype(int),
+        }
+    )
+    n_encoded_features = int(
+        pipeline.named_steps["preprocessor"].transform(X_train.iloc[:1]).shape[1]
+    )
+
     return {
         "X_train": X_train,
         "X_test": X_test,
         "y_train": y_train,
         "y_test": y_test,
         "pipeline": pipeline,
+        "y_pred": y_pred,
+        "test_accuracy": test_accuracy,
+        "test_error_rate": test_error_rate,
+        "baseline_accuracy": baseline_accuracy,
+        "cm": cm,
+        "tn": tn,
+        "fp": fp,
+        "fn": fn,
+        "tp": tp,
+        "class_metrics_df": class_metrics_df,
+        "n_encoded_features": n_encoded_features,
     }
 
 
@@ -1255,11 +1298,196 @@ def render_tab4_feature_importance(df: pd.DataFrame) -> None:
 
 
 # -----------------------------------------------------------------------------
+# Tab 5: Classification Model
+# -----------------------------------------------------------------------------
+def render_tab5_model(model_bundle: dict) -> None:
+    """Render Tab 5: Leakage-free Random Forest pipeline, algorithm justification, test metrics, and confusion matrix."""
+    st.header("5. Classification Model")
+    st.caption(
+        "Training and evaluating a leakage-free Random Forest classifier on all 17 predictors using a single "
+        "stratified 80/20 train/test split and a scikit-learn Pipeline."
+    )
+
+    X_train = model_bundle["X_train"]
+    X_test = model_bundle["X_test"]
+    y_train = model_bundle["y_train"]
+    y_test = model_bundle["y_test"]
+    acc_pct = model_bundle["test_accuracy"] * 100
+    err_pct = model_bundle["test_error_rate"] * 100
+    base_pct = model_bundle["baseline_accuracy"] * 100
+    gain_pp = acc_pct - base_pct
+    tn = model_bundle["tn"]
+    fp = model_bundle["fp"]
+    fn = model_bundle["fn"]
+    tp = model_bundle["tp"]
+
+    # -------------------------------------------------------------------------
+    # Section 1: Model Setup (Left) & Test Performance Beside Model Area (Right)
+    # -------------------------------------------------------------------------
+    col_model, col_perf = st.columns([1.45, 1.0])
+
+    with col_model:
+        st.subheader("1. Train/Test Split & Leakage-Free Pipeline")
+        split_df = pd.DataFrame(
+            [
+                {
+                    "Partition": "Training Set (80%)",
+                    "Sessions": len(X_train),
+                    "No Purchase (False)": int((~y_train).sum()),
+                    "Purchase (True)": int(y_train.sum()),
+                    "Purchase Rate (%)": round(float(y_train.mean() * 100), 2),
+                },
+                {
+                    "Partition": "Test Set (20%)",
+                    "Sessions": len(X_test),
+                    "No Purchase (False)": int((~y_test).sum()),
+                    "Purchase (True)": int(y_test.sum()),
+                    "Purchase Rate (%)": round(float(y_test.mean() * 100), 2),
+                },
+            ]
+        )
+        st.dataframe(split_df, width="stretch", hide_index=True)
+
+        st.markdown(
+            f"""
+            <div class="info-card">
+                <strong>Leakage-Free Pipeline Architecture (Full 17 Features)</strong><br><br>
+                <ul>
+                    <li><strong>Stratified Split:</strong> <code>train_test_split(test_size=0.20, random_state=42, stratify=y)</code>
+                    preserves the exact 84.5% / 15.5% class ratio in both sets before any model fitting occurs.</li>
+                    <li><strong>Preprocessing (<code>ColumnTransformer</code>):</strong> Passes the 10 numeric predictors unchanged
+                    (<code>"passthrough"</code>) and fits <code>OneHotEncoder(handle_unknown="ignore")</code> on the 7 categorical
+                    predictors <strong>exclusively on <code>X_train</code></strong>, producing
+                    <strong>{model_bundle['n_encoded_features']} encoded features</strong>.</li>
+                    <li><strong>Scale Decision (Ref. Tab 3):</strong> Per our Tab 3 Scale Check, normalization/standardization is
+                    intentionally omitted because tree-based Random Forest splits are unaffected by feature scales.</li>
+                    <li><strong>Classifier:</strong> <code>RandomForestClassifier(n_estimators=200, random_state=42)</code>
+                    trained inside the same <code>Pipeline</code> (reused identically for Tab 6 live predictions).</li>
+                </ul>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        st.subheader("2. Algorithm Choice — Why Random Forest over kNN?")
+        st.markdown(
+            """
+            <div class="info-card">
+                <strong>Justification for Choosing Random Forest (vs. k-Nearest Neighbors)</strong><br><br>
+                <ul>
+                    <li><strong>High-Dimensional Sparse Space:</strong> One-Hot Encoding the 7 nominal predictors expands the
+                    feature matrix to <strong>75 columns</strong> (65 binary 0/1 indicators). Distance-based kNN degrades in
+                    high-dimensional sparse spaces (curse of dimensionality), whereas Random Forest selects informative
+                    splits naturally.</li>
+                    <li><strong>Robustness to Skewness &amp; Outliers:</strong> E-commerce browsing counts and durations are
+                    heavily right-skewed with genuine high-value outliers retained from Tab 3; Random Forest splits depend on
+                    rank order rather than Euclidean distance, making it far more resilient.</li>
+                    <li><strong>Non-Linear Feature Interactions:</strong> Decision-tree ensembles naturally capture
+                    conditional shopping patterns (such as low <code>ExitRates</code> combined with positive
+                    <code>PageValues</code> in peak months like November).</li>
+                    <li><strong>Scale Invariance:</strong> Unlike kNN, Random Forest requires no feature scaling despite the
+                    ~320,000× range gap between <code>BounceRates</code> and <code>ProductRelated_Duration</code>.</li>
+                </ul>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    with col_perf:
+        st.subheader("Test-Set Performance")
+        p1, p2 = st.columns(2)
+        p1.metric("Test Accuracy", f"{acc_pct:.2f}%")
+        p2.metric("Test Error Rate", f"{err_pct:.2f}%")
+
+        p3, p4 = st.columns(2)
+        p3.metric("Baseline Accuracy", f"{base_pct:.2f}%")
+        p4.metric("Gain vs. Baseline", f"+{gain_pp:.2f} pp")
+
+        st.caption(
+            f"Correctly classified **{tn + tp:,} / {len(y_test):,}** unseen test sessions "
+            f"(**{fp + fn:,}** errors). Compared to the {base_pct:.2f}% majority-class baseline, "
+            f"the model improves accuracy by **+{gain_pp:.2f} percentage points**."
+        )
+
+        st.markdown("**Per-Class Test Metrics**")
+        st.dataframe(model_bundle["class_metrics_df"], width="stretch", hide_index=True)
+
+        st.info(
+            "**Honest Imbalance Note:** On an imbalanced dataset (84.53% No Purchase vs. 15.47% Purchase), "
+            "overall accuracy alone does not tell the whole story. While `Purchase (True)` achieves solid "
+            "**75.93% precision**, its **47.91% recall** shows that roughly half of actual buyers are missed at "
+            "the default 0.50 probability threshold."
+        )
+
+    st.markdown("---")
+
+    # -------------------------------------------------------------------------
+    # Section 3: Confusion Matrix Heatmap & E-Commerce Error Interpretation
+    # -------------------------------------------------------------------------
+    st.subheader("3. Test-Set Confusion Matrix & Error Analysis")
+    col_cm, col_cm_text = st.columns([1.25, 1.0])
+
+    with col_cm:
+        cm = model_bundle["cm"]
+        total_test = len(y_test)
+        quad_labels = [["TN", "FP"], ["FN", "TP"]]
+        annot_matrix = np.empty_like(cm, dtype=object)
+        for r in range(2):
+            for c in range(2):
+                val = int(cm[r, c])
+                pct = (val / total_test) * 100
+                annot_matrix[r, c] = f"{quad_labels[r][c]}\n{val:,}\n({pct:.2f}%)"
+
+        fig_cm, ax_cm = plt.subplots(figsize=(6.2, 4.6))
+        sns.heatmap(
+            cm,
+            annot=annot_matrix,
+            fmt="",
+            cmap="YlGnBu",
+            cbar=True,
+            square=True,
+            linewidths=1.0,
+            linecolor="white",
+            xticklabels=["No Purchase (False)", "Purchase (True)"],
+            yticklabels=["No Purchase (False)", "Purchase (True)"],
+            annot_kws={"fontsize": 11, "fontweight": "bold"},
+            ax=ax_cm,
+        )
+        ax_cm.set_title("Confusion Matrix — Held-Out Test Set (n = 2,466)", fontsize=12, fontweight="bold", pad=12)
+        ax_cm.set_xlabel("Predicted Label", fontsize=11)
+        ax_cm.set_ylabel("Actual Label", fontsize=11)
+        fig_cm.tight_layout()
+        st.pyplot(fig_cm)
+        plt.close(fig_cm)
+
+    with col_cm_text:
+        st.markdown(
+            f"""
+            <div class="info-card">
+                <strong>Confusion Matrix Interpretation (E-Commerce Perspective)</strong><br><br>
+                Across the <strong>{total_test:,}</strong> held-out test sessions, the model correctly identifies
+                <strong>{tn:,}</strong> non-purchasing sessions (<strong>TN</strong>) and <strong>{tp:,}</strong>
+                purchasing sessions (<strong>TP</strong>), while producing <strong>{fp:,} False Positives</strong>
+                and <strong>{fn:,} False Negatives</strong>. Because non-purchasing sessions dominate the dataset,
+                False Negatives (<strong>{fn}</strong> missed real buyers) noticeably outnumber False Positives
+                (<strong>{fp}</strong> non-buyers flagged as buyers). In an e-commerce setting, a low False Positive
+                count keeps promotional costs under control (<strong>75.93% precision</strong> when targeting predicted
+                buyers), whereas the {fn} False Negatives represent missed opportunities to convert real shoppers with
+                timely checkout nudges or cart reminders—a trade-off that a business could tune by lowering the
+                prediction threshold below 0.50.
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+
+# -----------------------------------------------------------------------------
 # Main Application Entry Point
 # -----------------------------------------------------------------------------
 def main() -> None:
     df_raw = load_raw_data()
-    render_sidebar(df_raw)
+    model_bundle = train_full_rf_bundle(df_raw)
+    render_sidebar(df_raw, model_bundle)
 
     st.title("🛒 Online Shoppers Purchasing Intention Classifier")
     st.caption(
@@ -1290,8 +1518,7 @@ def main() -> None:
         render_tab4_feature_importance(df_raw)
 
     with tab5:
-        st.header("5. Classification Model")
-        st.info("Coming in Step 5: Leakage-free Random Forest Pipeline with stratified train/test split and test-set metrics.")
+        render_tab5_model(model_bundle)
 
     with tab6:
         st.header("6. Make a Prediction")
